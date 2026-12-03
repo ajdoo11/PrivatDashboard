@@ -355,7 +355,7 @@ function navHTML(cur) {
 const views = {};
 function applyTheme() { const t = S.settings.theme; if (t === 'auto') document.documentElement.removeAttribute('data-theme'); else document.documentElement.dataset.theme = t; }
 function render() {
-  if (booted && S) { ensureAccount(); autoCloseOverdue(); }
+  if (booted && S) { ensureAccount(); autoCloseOverdue(); syncPaidTs(); }
   const r = route();
   let html;
   try { html = (views[r.mod] || views.home)(r); }
@@ -492,8 +492,10 @@ const costNow = c => has(c.actual) ? +c.actual : has(c.offer) ? +c.offer : (+c.b
 function houseStats() {
   let planned = 0, stand = 0, paid = 0;
   for (const c of S.hcosts) { planned += +c.budget || 0; stand += costNow(c); if (c.status === 'bezahlt') paid += costNow(c); }
-  const budget = +S.house.budget || 0;
-  return {budget, planned, stand, paid, reserve: budget - stand};
+  // Budget = Geld auf dem Konto (synchron mit Finanzen → Konto); ohne Abgleich das eingetragene Gesamtbudget minus Bezahltes
+  const ac = accountCalc();
+  const budget = ac.hasBal ? ac.konto : Math.max(0, (+S.house.budget || 0) - paid);
+  return {budget, planned, stand, paid, reserve: budget - (stand - paid)};
 }
 const roomStand = r => S.hcosts.filter(c => c.roomId === r.id).reduce((a, c) => a + costNow(c), 0);
 const unitStand = u => S.hcosts.filter(c => c.unitId === u.id).reduce((a, c) => a + costNow(c), 0);
@@ -769,10 +771,25 @@ function finGoals() {
   }).join('') + `<div class="hint">${ic('coin', 16)}<span>Einzahlungen werden im jeweiligen Monat unter «Sparen» verbucht – so siehst du, wie viel vom Sparpotenzial wirklich gespart wurde.</span></div>`;
 }
 // ---------- Kontrolle Konto ----------
-// Anker = Kontostand laut Bank an einem Datum. Seither zählen bezahlte Einnahmen/Ausgaben/Sparen.
+// Gesamt = Betrag laut Bank am Abgleich-Zeitpunkt, danach bezahlte Einnahmen, Ausgaben und Hausbau-Zahlungen.
+// Sparen steckt schon im Kontostand: es wird nicht extra dazugerechnet.
 const txDate = e => e.paidAt || e.due || (e.month + '-01');
 const monthClosed = mk => !!(S.months[mk] && S.months[mk].closed);
-const closeDate = mk => (S.months[mk] && S.months[mk].closedAt) || (mk + '-28');
+const anchorTs = A => A.asOfTs || Date.parse(A.asOf + 'T23:59:59');
+// Merkt sich, wann etwas bezahlt wurde (auf die Sekunde), damit auch gleiche Tage stimmen
+function syncPaidTs() {
+  const now = Date.now(); let ch = false;
+  for (const e of S.entries) {
+    if (e.paid && !e.paidTs) { e.paidTs = now; ch = true; }
+    else if (!e.paid && e.paidTs) { e.paidTs = null; ch = true; }
+  }
+  for (const c of S.hcosts) {
+    const p = c.status === 'bezahlt';
+    if (p && !c.paidTs) { c.paidTs = now; ch = true; }
+    else if (!p && c.paidTs) { c.paidTs = null; ch = true; }
+  }
+  if (ch) save();
+}
 // Monat abschliessen: offene Rechnungen werden als bezahlt markiert (auto = zur Prüfung gekennzeichnet)
 function closeMonth(mk, date, auto) {
   const m = S.months[mk] || (S.months[mk] = {closed: false, gen: []});
@@ -786,71 +803,70 @@ function autoCloseOverdue() {
   for (const mk of keys) { if (!mk || mk >= cm || monthClosed(mk)) continue; closeMonth(mk, mAdd(mk, 1) + '-01', true); ch = true; }
   if (ch) save();
 }
-// Einmaliger Neustart der Konto-Kontrolle (Version 2): alles leer, Kontostand neu eintragen
-function ensureAccount() { if (S.account.v !== 2) { S.account = {v: 2, balance: null, asOf: '', reserved: 0, checks: []}; save(); } }
+// Einmaliger Neustart der Konto-Kontrolle (Version 2)
+function ensureAccount() { if (S.account.v !== 2) { S.account = {v: 2, balance: null, asOf: '', asOfTs: 0, checks: []}; save(); } }
 function accountCalc() {
-  const A = S.account, cm = curMonth(), hasBal = A.balance != null && A.balance !== '';
+  const A = S.account, cm = curMonth(), hasBal = A.balance != null && A.balance !== '', aTs = anchorTs(A);
+  // Nach dem Abgleich bezahlt?
+  const after = (x, d) => x.paidTs ? x.paidTs > aTs : (d || '') > (A.asOf || '');
   let inc = 0, out = 0, saved = 0;
   if (hasBal) for (const e of S.entries) {
+    if (!e.paid) continue;
     const a = +e.amount || 0;
-    if (e.kind === 'saving') { if (monthClosed(e.month) && closeDate(e.month) > A.asOf) saved += a; continue; }
-    if (!e.paid || !(txDate(e) > A.asOf)) continue;
-    if (e.kind === 'income') inc += a; else out += a;
+    if (!after(e, txDate(e))) continue;
+    if (e.kind === 'income') inc += a; else if (e.kind === 'saving') saved += a; else out += a;
   }
-  const konto = hasBal ? (+A.balance) + inc - out - saved : null;
-  // Bezahlte Hausbau-Kosten (mit Datum nach dem Anker) gehen von der Reserve ab – sie sind das Hausbau-Geld
-  const houseSpent = hasBal ? S.hcosts.filter(c => c.status === 'bezahlt' && c.paidAt && c.paidAt > A.asOf).reduce((a, c) => a + costNow(c), 0) : 0;
-  const reserve = (+A.reserved || 0) + saved - houseSpent;
-  const openOutList = S.entries.filter(e => e.month <= cm && ((!e.paid && (e.kind === 'fixed' || e.kind === 'variable')) || (e.kind === 'saving' && e.month === cm && !monthClosed(cm))));
-  const savedOpen = S.entries.filter(e => e.kind === 'saving' && e.month === cm && !monthClosed(cm)).reduce((a, e) => a + (+e.amount || 0), 0);
-  const openInList = S.entries.filter(e => !e.paid && e.month <= cm && e.kind === 'income');
-  const openOut = openOutList.reduce((a, e) => a + (+e.amount || 0), 0), openIn = openInList.reduce((a, e) => a + (+e.amount || 0), 0);
+  const houseSpent = hasBal ? S.hcosts.filter(c => c.status === 'bezahlt' && after(c, c.paidAt)).reduce((a, c) => a + costNow(c), 0) : 0;
+  const konto = hasBal ? (+A.balance) + inc - out - houseSpent : null;
+  const openOutList = S.entries.filter(e => !e.paid && e.month <= cm && (e.kind === 'fixed' || e.kind === 'variable'));
+  const openOut = openOutList.reduce((a, e) => a + (+e.amount || 0), 0);
+  const openIn = S.entries.filter(e => !e.paid && e.month <= cm && e.kind === 'income').reduce((a, e) => a + (+e.amount || 0), 0);
+  const openHouse = S.hcosts.filter(c => c.status !== 'bezahlt').reduce((a, c) => a + costNow(c), 0);
   const base = konto || 0;
-  return {hasBal, konto, inc, out, saved, reserve, houseSpent, savedOpen, total: base + reserve, openOut, openIn, openOutList,
-    free: base - openOut, forecast: base - openOut + openIn};
+  return {hasBal, konto, inc, out, saved, houseSpent, openOut, openOutList, openIn, openHouse,
+    houseRest: base - openHouse, free: base - openOut - openHouse, forecast: base - openOut - openHouse + openIn};
 }
 function finAccount() {
   const A = S.account, c = accountCalc();
-  if (!c.hasBal) return `<div class="card"><p class="empty">Noch kein Kontostand erfasst.<br>Trag den aktuellen Kontostand deiner Bank ein. Ab dann rechnet die App mit: Einnahmen rein, Ausgaben und Sparen raus.</p>
+  if (!c.hasBal) return `<div class="card"><p class="empty">Noch kein Kontostand erfasst.<br>Trag den Gesamtbetrag ein, der laut Bank auf dem Konto ist. Ab dann rechnet die App mit.</p>
     <div style="text-align:center"><button class="btn pri" data-a="accountCheck">${ic('plus', 16)} Kontostand eintragen</button></div></div>`;
+  const H = houseStats();
   const diffSum = A.checks.reduce((a, x) => a + (+x.diff || 0), 0);
   const neg = v => v < 0 ? 'var(--danger)' : 'inherit';
   return `<div class="card">
-      <div class="l small muted">Kontostand jetzt (berechnet)</div><div class="big" style="color:${neg(c.konto)}">${chf0(c.konto)}</div>
-      <div class="small muted">Bank am ${fmtD(A.asOf)}: ${chf0(A.balance)} · seither +${chf0(c.inc)} Eingänge, −${chf0(c.out)} Ausgaben, −${chf0(c.saved)} gespart</div>
+      <div class="l small muted">Gesamt auf dem Konto</div><div class="big" style="color:${neg(c.konto)}">${chf0(c.konto)}</div>
+      <div class="small muted">Bank am ${fmtD(A.asOf)}: ${chf0(A.balance)} · seither +${chf0(c.inc)} Eingänge, −${chf0(c.out)} Ausgaben, −${chf0(c.houseSpent)} Hausbau bezahlt</div>
       <div class="stats" style="margin-top:12px">
-        <div class="stat"><div class="l">Gespart (Reserve)</div><div class="v" style="color:var(--house)">${chf0(c.reserve)}</div></div>
-        <div class="stat"><div class="l">Gesamt inkl. Reserve</div><div class="v">${chf0(c.total)}</div></div>
+        <div class="stat"><div class="l">Offene Hausbau-Kosten</div><div class="v">${chf0(c.openHouse)}</div></div>
+        <div class="stat"><div class="l">Rest für das Haus</div><div class="v" style="color:${neg(c.houseRest)}">${chf0(c.houseRest)}</div></div>
         <div class="stat"><div class="l">Sicher frei bis nächsten Monat</div><div class="v" style="color:${neg(c.free)}">${chf0(c.free)}</div></div>
         <div class="stat"><div class="l">Mit erwarteten Einnahmen</div><div class="v" style="color:${neg(c.forecast)}">${chf0(c.forecast)}</div></div>
       </div>
-      <div class="small muted" style="margin-top:10px">Sicher frei = Konto minus alle noch offenen Ausgaben und geplanten Sparbeträge. Gespart wird erst beim Monatsabschluss verbucht.</div>
-      ${c.savedOpen ? `<div class="small muted" style="margin-top:6px">Diesen Monat gespart, noch nicht verbucht: ${chf0(c.savedOpen)}</div>` : ''}
+      <div class="small muted" style="margin-top:10px">Sicher frei = Konto minus alle offenen Ausgaben und offenen Hausbau-Kosten. Sparen steckt schon im Kontostand und wird nicht extra dazugerechnet.</div>
+      ${c.saved ? `<div class="small muted" style="margin-top:6px">Gespart seit dem letzten Abgleich: ${chf0(c.saved)}</div>` : ''}
       <div class="gridbtns" style="margin-top:12px"><button class="btn pri block" data-a="accountCheck">${ic('check', 16)} Mit Bank abgleichen</button></div>
     </div>
     <div class="card"><div class="ch"><h3>Hausbau</h3><a class="btn sm" href="#/house/kosten">Kosten</a></div>
-      <div class="kv"><span>Budget</span><span>${S.house.budget ? chf0(S.house.budget) : 'im Haus-Tab eintragen'}</span><span>Kosten geplant</span><span>${chf0(houseStats().stand)}</span><span>Davon bezahlt</span><span>${chf0(houseStats().paid)}</span><span>Noch zu zahlen</span><span>${chf0(Math.max(0, houseStats().stand - houseStats().paid))}</span><span>Reserve gespart</span><span>${chf0(c.reserve)}</span></div>
-      <div class="hint"><span>${(c.reserve - Math.max(0, houseStats().stand - houseStats().paid)) >= 0 ? `Reserve reicht – ${chf0(c.reserve - Math.max(0, houseStats().stand - houseStats().paid))} Luft` : `Reserve fehlt noch ${chf0(Math.max(0, houseStats().stand - houseStats().paid) - c.reserve)}`}</span></div>
-      <div class="small muted">Hausbau-Zahlungen im Haus-Tab als «bezahlt» mit Datum markieren – sie gehen automatisch von der Reserve ab.</div></div>
+      <div class="kv"><span>Budget (= Konto)</span><span>${chf0(H.budget)}</span><span>Kosten gesamt</span><span>${chf0(H.stand)}</span><span>Davon bezahlt</span><span>${chf0(H.paid)}</span><span>Noch offen</span><span>${chf0(c.openHouse)}</span></div>
+      <div class="hint"><span>${c.houseRest >= 0 ? `Nach allen offenen Hauskosten bleiben ${chf0(c.houseRest)}` : `Es fehlen noch ${chf0(-c.houseRest)} für die offenen Hauskosten`}</span></div>
+      <div class="small muted">Hauskosten im Haus-Tab auf «bezahlt» setzen: sie werden sofort vom Konto und vom Haus-Budget abgezogen.</div></div>
     <div class="card"><div class="ch"><h3>Noch offen</h3><span class="badge">${c.openOutList.length}</span><b class="amt">${chf0(c.openOut)}</b></div>
-      ${c.openOutList.sort((a, b) => (a.due || a.month).localeCompare(b.due || b.month)).map(entryRow).join('') || '<p class="empty">Nichts mehr offen</p>'}
-      ${c.openIn ? `<div class="small muted" style="margin-top:8px">Noch erwartet an Einnahmen: ${chf0(c.openIn)}</div>` : ''}</div>
+      ${c.openOutList.slice().sort((a, b) => (a.due || a.month).localeCompare(b.due || b.month)).map(entryRow).join('') || '<p class="empty">Nichts mehr offen</p>'}
+      ${c.openIn ? `<div class="small muted" style="margin-top:8px">Noch erwartete Einnahmen: ${chf0(c.openIn)}</div>` : ''}</div>
     <div class="card"><div class="ch"><h3>Abgleiche</h3><span class="badge ${diffSum < 0 ? 'warn' : 'ok'}">Differenz gesamt ${chf0(diffSum)}</span></div>
       ${A.checks.slice().reverse().map(x => `<div class="row"><div class="grow"><div class="t">${fmtD(x.date)} · Bank ${chf0(x.actual)}</div><div class="s">Erwartet war ${chf0(x.expected)}</div></div>
         <div class="amt" style="color:${Math.abs(x.diff) < 1 ? 'var(--ok)' : neg(x.diff)}">${Math.abs(x.diff) < 1 ? 'stimmt' : (x.diff > 0 ? '+' : '') + chf0(x.diff)}</div></div>`).join('') || '<p class="empty">Noch kein Abgleich</p>'}</div>
-    <div class="hint">${ic('shield', 16)}<span>Eine Differenz heisst: Auf dem Konto fehlt Geld, das du nicht erfasst hast (oder es kam etwas unerwartet dazu). Ausgaben gleich nach Bezahlung als bezahlt markieren, dann bleibt die Differenz klein.</span></div>`;
+    <div class="hint">${ic('shield', 16)}<span>Eine Differenz heisst: Auf dem Konto fehlt Geld, das du nicht erfasst hast. Ausgaben und Hauskosten gleich als bezahlt markieren, dann bleibt die Differenz klein.</span></div>`;
 }
 function accountForm() {
-  const c = accountCalc();
-  form({title: 'Kontostand abgleichen', accent: 'fin', data: {actual: c.hasBal ? '' : '', date: today(), reserved: Math.round(c.reserve * 100) / 100}, fields: [
-    {k: 'actual', l: 'Kontostand laut Bank (CHF, ohne Reserve)', t: 'number', req: true},
-    {k: 'date', l: 'Stand vom', t: 'date', half: true},
-    {k: 'reserved', l: 'Gespart / Reserve Hausbau (CHF)', t: 'number', half: true}],
+  form({title: 'Kontostand abgleichen', accent: 'fin', data: {actual: '', date: today()}, fields: [
+    {k: 'actual', l: 'Gesamt auf dem Konto laut Bank (CHF)', t: 'number', req: true},
+    {k: 'date', l: 'Stand vom', t: 'date', half: true}],
     saveLabel: 'Speichern', onSave(v) {
       const A = S.account, before = accountCalc();
       const actual = +v.actual, date = v.date || today();
       if (before.hasBal) A.checks.push({id: 'ck' + Date.now(), date, expected: Math.round(before.konto * 100) / 100, actual, diff: Math.round((actual - before.konto) * 100) / 100});
-      A.balance = actual; A.asOf = date; A.reserved = v.reserved == null ? before.reserve : v.reserved;
+      A.balance = actual; A.asOf = date; A.asOfTs = date === today() ? Date.now() : Date.parse(date + 'T23:59:59');
       toast(before.hasBal ? (Math.abs(actual - before.konto) < 1 ? 'Stimmt – alles erfasst' : `Differenz ${chf0(actual - before.konto)} gemerkt`) : 'Kontostand gespeichert');
     }});
 }
