@@ -122,7 +122,7 @@ function blank() {
     house: {name: 'Unser Haus', budget: null, start: '', moveIn: '', address: '', note: ''},
     units: [], rooms: [], hcosts: [], offers: [], milestones: [], contacts: [], defects: [], hnotes: [],
     files: [], contracts: [], warranties: [], bills: [],
-    account: {balance: null, asOf: '', reserved: 0, checks: []},
+    account: {v: 2, balance: null, asOf: '', reserved: 0, checks: []},
   };
 }
 function migrate() {
@@ -355,6 +355,7 @@ function navHTML(cur) {
 const views = {};
 function applyTheme() { const t = S.settings.theme; if (t === 'auto') document.documentElement.removeAttribute('data-theme'); else document.documentElement.dataset.theme = t; }
 function render() {
+  if (booted && S) { ensureAccount(); autoCloseOverdue(); }
   const r = route();
   let html;
   try { html = (views[r.mod] || views.home)(r); }
@@ -707,7 +708,7 @@ function quickEntry() {
 function entryRow(e) {
   const tpl = e.templateId && byId('templates', e.templateId);
   const late = !e.paid && e.due && e.due < today();
-  const badges = (e.source?.type === 'shop' ? ' <span class="badge shop">Einkauf</span>' : '') + (e.source?.type === 'bill' ? ' <span class="badge warn">Rechnung</span>' : '') + (tpl?.contractId ? ' <span class="badge safe">Vertrag</span>' : '') + (e.goalId ? ' <span class="badge fin">Sparziel</span>' : '');
+  const badges = (e.source?.type === 'shop' ? ' <span class="badge shop">Einkauf</span>' : '') + (e.source?.type === 'bill' ? ' <span class="badge warn">Rechnung</span>' : '') + (tpl?.contractId ? ' <span class="badge safe">Vertrag</span>' : '') + (e.goalId ? ' <span class="badge fin">Sparziel</span>' : '') + (e.autoPaid ? ' <span class="badge warn" title="Automatisch als bezahlt markiert">auto · prüfen</span>' : '');
   const sub = [e.category, e.paid ? (e.paidAt ? (e.kind === 'income' ? 'erhalten ' : 'bezahlt ') + fmtDs(e.paidAt) : 'bezahlt') : e.due ? (late ? 'überfällig seit ' : 'fällig ') + fmtDs(e.due) : 'offen', e.by && mem(e.by) ? mem(e.by).name : ''].filter(Boolean).join(' · ');
   return `<div class="row"><span class="catic">${CAT_IC[e.category] || (e.kind === 'saving' ? '🐷' : '📦')}</span>
     <div class="grow clickable" data-a="edit" data-c="entries" data-id="${e.id}"><div class="t">${esc(e.name)}${badges}</div><div class="s"${late ? ' style="color:var(--danger)"' : ''}>${esc(sub)}</div></div>
@@ -718,11 +719,10 @@ function finMonth() {
   const mk = ui.finMonth, m = S.months[mk] || {}, T = totals(mk), E = ents(mk);
   const sec = (kind, label) => {
     const xs = E.filter(e => e.kind === kind).sort((a, b) => kind === 'variable' ? (b.paidAt || '').localeCompare(a.paidAt || '') || (b.createdAt || 0) - (a.createdAt || 0) : (a.due || '').localeCompare(b.due || ''));
-    if (!xs.length && kind === 'saving') return '';
     const paid = xs.filter(e => e.paid).length;
     return `<div class="card"><div class="ch"><h3>${label}</h3><span class="badge">${kind === 'variable' ? xs.length : paid + '/' + xs.length}</span><b class="amt">${chf(xs.reduce((a, e) => a + (+e.amount || 0), 0))}</b></div>
       ${xs.map(entryRow).join('') || `<p class="empty">Noch keine Einträge</p>`}
-      ${kind === 'variable' || kind === 'income' ? `<div class="addrow"><button class="btn sm" data-a="entryNew" data-kind="${kind}">${ic('plus', 15)} ${kind === 'income' ? 'Einnahme' : 'Ausgabe'} mit Details</button></div>` : kind === 'fixed' ? `<div class="addrow"><a class="btn sm" href="#/fin/fix">${ic('repeat', 15)} Fixposten verwalten</a></div>` : ''}</div>`;
+      ${kind === 'variable' || kind === 'income' ? `<div class="addrow"><button class="btn sm" data-a="entryNew" data-kind="${kind}">${ic('plus', 15)} ${kind === 'income' ? 'Einnahme' : 'Ausgabe'} mit Details</button></div>` : kind === 'fixed' ? `<div class="addrow"><a class="btn sm" href="#/fin/fix">${ic('repeat', 15)} Fixposten verwalten</a></div>` : kind === 'saving' ? `<div class="addrow"><button class="btn sm" data-a="entryNew" data-kind="saving">${ic('plus', 15)} Sparen eintragen</button></div><div class="small muted">Gespartes wird beim Monatsabschluss in die Reserve verbucht.</div>` : ''}</div>`;
   };
   const unpaidFixed = E.filter(e => e.kind === 'fixed' && !e.paid).reduce((a, e) => a + (+e.amount || 0), 0);
   return `<div class="card"><div class="mnav"><button class="icon-btn" data-a="finMonth" data-n="-1" aria-label="Vorheriger Monat">${ic('left')}</button><b>${fmtM(mk)}${m.closed ? ` <span class="badge">${ic('lock', 11)} abgeschlossen</span>` : ''}</b><button class="icon-btn" data-a="finMonth" data-n="1" aria-label="Nächster Monat">${ic('right')}</button></div>
@@ -771,21 +771,42 @@ function finGoals() {
 // ---------- Kontrolle Konto ----------
 // Anker = Kontostand laut Bank an einem Datum. Seither zählen bezahlte Einnahmen/Ausgaben/Sparen.
 const txDate = e => e.paidAt || e.due || (e.month + '-01');
+const monthClosed = mk => !!(S.months[mk] && S.months[mk].closed);
+const closeDate = mk => (S.months[mk] && S.months[mk].closedAt) || (mk + '-28');
+// Monat abschliessen: offene Rechnungen werden als bezahlt markiert (auto = zur Prüfung gekennzeichnet)
+function closeMonth(mk, date, auto) {
+  const m = S.months[mk] || (S.months[mk] = {closed: false, gen: []});
+  m.closed = true; m.closedAt = date; m.autoClosed = !!auto;
+  for (const e of S.entries) if (e.month === mk && !e.paid && e.source?.type === 'bill' && e.kind !== 'income') { e.paid = true; e.paidAt = date; e.autoPaid = !!auto; }
+}
+// Ab dem 1. des Folgemonats werden offene Monate automatisch abgeschlossen
+function autoCloseOverdue() {
+  const cm = curMonth(), keys = new Set([...Object.keys(S.months), ...S.entries.map(e => e.month)]);
+  let ch = false;
+  for (const mk of keys) { if (!mk || mk >= cm || monthClosed(mk)) continue; closeMonth(mk, mAdd(mk, 1) + '-01', true); ch = true; }
+  if (ch) save();
+}
+// Einmaliger Neustart der Konto-Kontrolle (Version 2): alles leer, Kontostand neu eintragen
+function ensureAccount() { if (S.account.v !== 2) { S.account = {v: 2, balance: null, asOf: '', reserved: 0, checks: []}; save(); } }
 function accountCalc() {
   const A = S.account, cm = curMonth(), hasBal = A.balance != null && A.balance !== '';
   let inc = 0, out = 0, saved = 0;
   if (hasBal) for (const e of S.entries) {
-    if (!e.paid || !(txDate(e) > A.asOf)) continue;
     const a = +e.amount || 0;
-    if (e.kind === 'income') inc += a; else if (e.kind === 'saving') saved += a; else out += a;
+    if (e.kind === 'saving') { if (monthClosed(e.month) && closeDate(e.month) > A.asOf) saved += a; continue; }
+    if (!e.paid || !(txDate(e) > A.asOf)) continue;
+    if (e.kind === 'income') inc += a; else out += a;
   }
   const konto = hasBal ? (+A.balance) + inc - out - saved : null;
-  const reserve = (+A.reserved || 0) + saved;
-  const openOutList = S.entries.filter(e => !e.paid && e.month <= cm && (e.kind === 'fixed' || e.kind === 'variable' || e.kind === 'saving'));
+  // Bezahlte Hausbau-Kosten (mit Datum nach dem Anker) gehen von der Reserve ab – sie sind das Hausbau-Geld
+  const houseSpent = hasBal ? S.hcosts.filter(c => c.status === 'bezahlt' && c.paidAt && c.paidAt > A.asOf).reduce((a, c) => a + costNow(c), 0) : 0;
+  const reserve = (+A.reserved || 0) + saved - houseSpent;
+  const openOutList = S.entries.filter(e => e.month <= cm && ((!e.paid && (e.kind === 'fixed' || e.kind === 'variable')) || (e.kind === 'saving' && e.month === cm && !monthClosed(cm))));
+  const savedOpen = S.entries.filter(e => e.kind === 'saving' && e.month === cm && !monthClosed(cm)).reduce((a, e) => a + (+e.amount || 0), 0);
   const openInList = S.entries.filter(e => !e.paid && e.month <= cm && e.kind === 'income');
   const openOut = openOutList.reduce((a, e) => a + (+e.amount || 0), 0), openIn = openInList.reduce((a, e) => a + (+e.amount || 0), 0);
   const base = konto || 0;
-  return {hasBal, konto, inc, out, saved, reserve, total: base + reserve, openOut, openIn, openOutList,
+  return {hasBal, konto, inc, out, saved, reserve, houseSpent, savedOpen, total: base + reserve, openOut, openIn, openOutList,
     free: base - openOut, forecast: base - openOut + openIn};
 }
 function finAccount() {
@@ -800,11 +821,17 @@ function finAccount() {
       <div class="stats" style="margin-top:12px">
         <div class="stat"><div class="l">Gespart (Reserve)</div><div class="v" style="color:var(--house)">${chf0(c.reserve)}</div></div>
         <div class="stat"><div class="l">Gesamt inkl. Reserve</div><div class="v">${chf0(c.total)}</div></div>
-        <div class="stat"><div class="l">Frei nach offenen Ausgaben</div><div class="v" style="color:${neg(c.free)}">${chf0(c.free)}</div></div>
-        <div class="stat"><div class="l">Prognose Monatsende</div><div class="v" style="color:${neg(c.forecast)}">${chf0(c.forecast)}</div></div>
+        <div class="stat"><div class="l">Sicher frei bis nächsten Monat</div><div class="v" style="color:${neg(c.free)}">${chf0(c.free)}</div></div>
+        <div class="stat"><div class="l">Mit erwarteten Einnahmen</div><div class="v" style="color:${neg(c.forecast)}">${chf0(c.forecast)}</div></div>
       </div>
+      <div class="small muted" style="margin-top:10px">Sicher frei = Konto minus alle noch offenen Ausgaben und geplanten Sparbeträge. Gespart wird erst beim Monatsabschluss verbucht.</div>
+      ${c.savedOpen ? `<div class="small muted" style="margin-top:6px">Diesen Monat gespart, noch nicht verbucht: ${chf0(c.savedOpen)}</div>` : ''}
       <div class="gridbtns" style="margin-top:12px"><button class="btn pri block" data-a="accountCheck">${ic('check', 16)} Mit Bank abgleichen</button></div>
     </div>
+    <div class="card"><div class="ch"><h3>Hausbau</h3><a class="btn sm" href="#/house/kosten">Kosten</a></div>
+      <div class="kv"><span>Budget</span><span>${S.house.budget ? chf0(S.house.budget) : 'im Haus-Tab eintragen'}</span><span>Kosten geplant</span><span>${chf0(houseStats().stand)}</span><span>Davon bezahlt</span><span>${chf0(houseStats().paid)}</span><span>Noch zu zahlen</span><span>${chf0(Math.max(0, houseStats().stand - houseStats().paid))}</span><span>Reserve gespart</span><span>${chf0(c.reserve)}</span></div>
+      <div class="hint"><span>${(c.reserve - Math.max(0, houseStats().stand - houseStats().paid)) >= 0 ? `Reserve reicht – ${chf0(c.reserve - Math.max(0, houseStats().stand - houseStats().paid))} Luft` : `Reserve fehlt noch ${chf0(Math.max(0, houseStats().stand - houseStats().paid) - c.reserve)}`}</span></div>
+      <div class="small muted">Hausbau-Zahlungen im Haus-Tab als «bezahlt» mit Datum markieren – sie gehen automatisch von der Reserve ab.</div></div>
     <div class="card"><div class="ch"><h3>Noch offen</h3><span class="badge">${c.openOutList.length}</span><b class="amt">${chf0(c.openOut)}</b></div>
       ${c.openOutList.sort((a, b) => (a.due || a.month).localeCompare(b.due || b.month)).map(entryRow).join('') || '<p class="empty">Nichts mehr offen</p>'}
       ${c.openIn ? `<div class="small muted" style="margin-top:8px">Noch erwartet an Einnahmen: ${chf0(c.openIn)}</div>` : ''}</div>
@@ -1553,7 +1580,7 @@ const A = {
   billQR(d) { billQR(d.id); },
   billEditFromQR(d) { closeModal(); billForm(d.id); },
   async copy(d) { try { await navigator.clipboard.writeText(d.v); toast('Kopiert'); } catch (e) { toast(d.v); } },
-  billPaid(d) { const b = byId('bills', d.id), e = b && byId('entries', b.entryId); if (e) { e.paid = true; e.paidAt = today(); toast('Als bezahlt markiert'); commit(); } },
+  billPaid(d) { const b = byId('bills', d.id), e = b && byId('entries', b.entryId); if (e) { e.paid = true; e.paidAt = today(); e.autoPaid = false; toast('Als bezahlt markiert'); commit(); } },
   billMailEdit() { form({title: 'Rechnungs-Eingang', accent: 'fin', data: {mail: S.flags.billMail || ''}, fields: [{k: 'mail', l: 'E-Mail-Adresse für Rechnungen', t: 'email', ph: 'z.B. zuhause.rechnungen@gmail.com'}],
     extra: `<div class="hint">${ic('mail', 16)}<span>Diese Adresse wird hier nur angezeigt. Den eigentlichen Import erledigt ein kleines Skript in diesem Postfach (Anleitung im GitHub-Repo unter <b>tools/</b>).</span></div>`,
     onSave(v) { S.flags = {...S.flags, billMail: v.mail.toLowerCase()}; }}); },
@@ -1563,8 +1590,8 @@ const A = {
     const f2 = $('#qentry'); if (f2 && keep) { f2.amount.value = keep.a; f2.name.value = keep.n; }
   },
   qCat(d, el) { ui.qCat = d.cat; document.querySelectorAll('#qcats .catchip').forEach(b => b.classList.toggle('on', b === el)); },
-  entryPaid(d) { const e = byId('entries', d.id); e.paid = !e.paid; e.paidAt = e.paid ? today() : ''; commit(); },
-  monthClose() { const m = S.months[ui.finMonth] || (S.months[ui.finMonth] = {closed: false, gen: []}); m.closed = !m.closed; toast(m.closed ? 'Monat abgeschlossen – bleibt als Auszug gespeichert' : 'Monat wieder geöffnet'); commit(); },
+  entryPaid(d) { const e = byId('entries', d.id); if (e.autoPaid) { e.autoPaid = false; e.paidAt = today(); toast('Zahlung bestätigt: bezahlt am heute'); commit(); return; } e.paid = !e.paid; e.paidAt = e.paid ? today() : ''; commit(); },
+  monthClose() { const mk = ui.finMonth; if (monthClosed(mk)) { S.months[mk].closed = false; S.months[mk].closedAt = null; toast('Monat wieder geöffnet'); } else { closeMonth(mk, today(), false); toast('Monat abgeschlossen – Sparen verbucht, offene Rechnungen bezahlt'); } commit(); },
   templateNew() { templateForm(null); },
   goalNew() { goalForm(null); },
   goalDeposit(d) { goalDeposit(d.id); },
