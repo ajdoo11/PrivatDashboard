@@ -900,10 +900,14 @@ function investHomeCard() {
 function depositForm(id) {
   const d = id ? S.invest.deposits.find(x => x.id === id) : {date: today()};
   if (!d) return;
-  form({title: id ? 'Einzahlung bearbeiten' : 'Einzahlung auf Swissquote', accent: 'fin', data: d, fields: [
+  form({title: id ? 'Überweisung bearbeiten' : 'Überweisung an Swissquote', accent: 'fin', data: d, fields: [
     {k: 'amount', l: 'Betrag (CHF)', t: 'number', req: true, half: true, ph: 'negativ = Auszahlung'}, {k: 'date', l: 'Datum', t: 'date', half: true},
     {k: 'note', l: 'Notiz', ph: 'optional'}],
-    onSave(v) { if (id) Object.assign(d, v); else S.invest.deposits.push({...v, id: uid(), createdAt: Date.now()}); toast('Einzahlung gespeichert'); },
+    onSave(v) {
+      v.paidTs = v.date === today() ? (d.date === v.date && d.paidTs ? d.paidTs : Date.now()) : 0;
+      if (id) Object.assign(d, v); else S.invest.deposits.push({...v, id: uid(), createdAt: Date.now()});
+      toast(v.amount < 0 ? 'Auszahlung gespeichert' : 'Überweisung an Swissquote gespeichert – im Konto als «Invest» abgezogen');
+    },
     onDelete: id ? () => { S.invest.deposits = S.invest.deposits.filter(x => x.id !== id); } : null});
 }
 function orderForm(id) {
@@ -982,13 +986,16 @@ function accountCalc() {
     if (e.kind === 'income') inc += a; else if (e.kind === 'saving') saved += a; else out += a;
   }
   const houseSpent = hasBal ? S.hcosts.filter(c => c.status === 'bezahlt' && after(c, c.paidAt)).reduce((a, c) => a + costNow(c), 0) : 0;
-  const konto = hasBal ? (+A.balance) + inc - out - houseSpent : null;
+  // Überweisungen ans Swissquote-Konto (Invest) gehen vom Konto weg, Auszahlungen kommen zurück
+  const invList = hasBal ? ((S.invest && S.invest.deposits) || []).filter(d => after(d, d.date)) : [];
+  const invOut = invList.reduce((a, d) => a + (+d.amount || 0), 0);
+  const konto = hasBal ? (+A.balance) + inc - out - houseSpent - invOut : null;
   const openOutList = S.entries.filter(e => !e.paid && e.month <= cm && (e.kind === 'fixed' || e.kind === 'variable'));
   const openOut = openOutList.reduce((a, e) => a + (+e.amount || 0), 0);
   const openIn = S.entries.filter(e => !e.paid && e.month <= cm && e.kind === 'income').reduce((a, e) => a + (+e.amount || 0), 0);
   const openHouse = S.hcosts.filter(c => c.status !== 'bezahlt').reduce((a, c) => a + costNow(c), 0);
   const base = konto || 0;
-  return {hasBal, konto, inc, out, saved, houseSpent, openOut, openOutList, openIn, openHouse,
+  return {hasBal, konto, inc, out, saved, houseSpent, invOut, invList, openOut, openOutList, openIn, openHouse,
     houseRest: base - openHouse, free: base - openOut - openHouse, forecast: base - openOut - openHouse + openIn};
 }
 function finAccount() {
@@ -1000,7 +1007,7 @@ function finAccount() {
   const neg = v => v < 0 ? 'var(--danger)' : 'inherit';
   return `<div class="card">
       <div class="l small muted">Gesamt auf dem Konto</div><div class="big" style="color:${neg(c.konto)}">${chf0(c.konto)}</div>
-      <div class="small muted">Bank am ${fmtD(A.asOf)}: ${chf0(A.balance)} · seither +${chf0(c.inc)} Eingänge, −${chf0(c.out)} Ausgaben, −${chf0(c.houseSpent)} Hausbau bezahlt</div>
+      <div class="small muted">Bank am ${fmtD(A.asOf)}: ${chf0(A.balance)} · seither +${chf0(c.inc)} Eingänge, −${chf0(c.out)} Ausgaben, −${chf0(c.houseSpent)} Hausbau bezahlt${c.invOut ? `, −${chf0(c.invOut)} <span class="badge fin">Invest</span>` : ''}</div>
       <div class="stats" style="margin-top:12px">
         <div class="stat"><div class="l">Offene Hausbau-Kosten</div><div class="v">${chf0(c.openHouse)}</div></div>
         <div class="stat"><div class="l">Rest für das Haus</div><div class="v" style="color:${neg(c.houseRest)}">${chf0(c.houseRest)}</div></div>
@@ -1011,6 +1018,7 @@ function finAccount() {
       ${c.saved ? `<div class="small muted" style="margin-top:6px">Gespart seit dem letzten Abgleich: ${chf0(c.saved)}</div>` : ''}
       <div class="gridbtns" style="margin-top:12px"><button class="btn pri block" data-a="accountCheck">${ic('check', 16)} Mit Bank abgleichen</button></div>
     </div>
+    ${investAccountCard(c)}
     <div class="card"><div class="ch"><h3>Hausbau</h3><a class="btn sm" href="#/house/kosten">Kosten</a></div>
       <div class="kv"><span>Budget (= Konto)</span><span>${chf0(H.budget)}</span><span>Kosten gesamt</span><span>${chf0(H.stand)}</span><span>Davon bezahlt</span><span>${chf0(H.paid)}</span><span>Noch offen</span><span>${chf0(c.openHouse)}</span></div>
       <div class="hint"><span>${c.houseRest >= 0 ? `Nach allen offenen Hauskosten bleiben ${chf0(c.houseRest)}` : `Es fehlen noch ${chf0(-c.houseRest)} für die offenen Hauskosten`}</span></div>
@@ -1022,6 +1030,15 @@ function finAccount() {
       ${A.checks.slice().reverse().map(x => `<div class="row"><div class="grow"><div class="t">${fmtD(x.date)} · Bank ${chf0(x.actual)}</div><div class="s">Erwartet war ${chf0(x.expected)}</div></div>
         <div class="amt" style="color:${Math.abs(x.diff) < 1 ? 'var(--ok)' : neg(x.diff)}">${Math.abs(x.diff) < 1 ? 'stimmt' : (x.diff > 0 ? '+' : '') + chf0(x.diff)}</div></div>`).join('') || '<p class="empty">Noch kein Abgleich</p>'}</div>
     <div class="hint">${ic('shield', 16)}<span>Eine Differenz heisst: Auf dem Konto fehlt Geld, das du nicht erfasst hast. Ausgaben und Hauskosten gleich als bezahlt markieren, dann bleibt die Differenz klein.</span></div>`;
+}
+function investAccountCard(c) {
+  const deps = ((S.invest && S.invest.deposits) || []).slice().sort((a, b) => (b.date || '').localeCompare(a.date || ''));
+  const ic2 = investCalc(), total = deps.reduce((a, d) => a + (+d.amount || 0), 0);
+  return `<div class="card"><div class="ch"><h3>Investiert</h3><span class="badge fin">Invest</span><span class="sp"></span><button class="icon-btn" data-a="invDeposit" aria-label="Überweisung an Swissquote erfassen">${ic('plus')}</button></div>
+    ${deps.length ? `<div class="kv"><span>An Swissquote überwiesen</span><span>${chf0(total)}</span>${ic2.total != null ? `<span>Wert heute</span><span>${chf0(ic2.total)} <b style="color:${plColor(ic2.totalPl)}">(${sgnChf(ic2.totalPl)})</b></span>` : ''}</div>
+    ${deps.map(d => `<div class="row clickable" data-a="invEdit" data-k="deposits" data-id="${d.id}"><span class="catic">📈</span><div class="grow"><div class="t">${+d.amount < 0 ? 'Auszahlung von Swissquote' : 'Überweisung an Swissquote'} <span class="badge fin">Invest</span></div><div class="s">${esc([fmtD(d.date), c.invList.includes(d) ? 'vom Konto abgezogen' : 'vor dem letzten Abgleich – steckt schon im Bankstand', d.note].filter(Boolean).join(' · '))}</div></div><div class="amt${+d.amount < 0 ? ' pos' : ''}">${+d.amount < 0 ? '+' : '−'} ${chf(Math.abs(+d.amount)).slice(4)}</div></div>`).join('')}
+    <div style="margin-top:8px"><a class="btn sm" href="#/fin/invest">${ic('chart', 15)} Zum Invest-Tab</a></div>`
+    : `<p class="empty">Noch keine Überweisung an Swissquote erfasst.</p><div style="text-align:center"><button class="btn pri" data-a="invDeposit">${ic('plus', 16)} Überweisung an Swissquote</button></div>`}</div>`;
 }
 function accountForm() {
   form({title: 'Kontostand abgleichen', accent: 'fin', data: {actual: '', date: today()}, fields: [
