@@ -123,6 +123,7 @@ function blank() {
     units: [], rooms: [], hcosts: [], offers: [], milestones: [], contacts: [], defects: [], hnotes: [],
     files: [], contracts: [], warranties: [], bills: [],
     account: {v: 2, balance: null, asOf: '', reserved: 0, checks: []},
+    invest: {deposits: [], orders: [], trades: []},
   };
 }
 function migrate() {
@@ -131,6 +132,7 @@ function migrate() {
   S.settings = {...b.settings, ...S.settings};
   S.house = {...b.house, ...S.house};
   S.account = {...b.account, ...S.account};
+  S.invest = {...b.invest, ...S.invest};
   if (!S.members.length) S.members = [
     {id: 'u1', name: 'Ajdin', role: 'adult', color: COLORS[0]},
     {id: 'u2', name: 'Elma', role: 'adult', color: COLORS[1]},
@@ -531,6 +533,7 @@ function alerts() {
   const uf = ents(curMonth()).filter(e => e.kind === 'fixed' && !e.paid && e.due && e.due < t);
   if (uf.length) a.push({lvl: 'warn', icon: 'coin', t: `${uf.length} Fixkosten noch nicht bezahlt`, s: uf.map(e => e.name).slice(0, 3).join(', '), href: '#/fin/monat'});
   for (const c of S.hcosts) if (c.due && c.status !== 'bezahlt') { const d = daysBetween(t, c.due); if (d <= 14) a.push({lvl: d < 0 ? 'danger' : 'warn', icon: 'house', t: `Hausbau-Zahlung: ${c.title}`, s: `fällig ${fmtD(c.due)} (${inDays(d)})`, c: 'hcosts', id: c.id}); }
+  for (const o of openOrders()) if (orderHit(o)) a.push({lvl: 'warn', icon: 'coin', t: `BTC-Limit ${usd0(o.limitUsd)} erreicht`, s: 'In Swissquote prüfen, ob die Order ausgeführt wurde', href: '#/fin/invest'});
   return a.sort((x, y) => (x.lvl === 'danger' ? 0 : 1) - (y.lvl === 'danger' ? 0 : 1));
 }
 
@@ -578,6 +581,7 @@ views.home = () => {
       <div class="search">${ic('search', 18)}<input id="gsearch" data-in="gsearch" placeholder="Alles durchsuchen …" autocomplete="off"></div>
       <div id="gresults"></div>
       <div class="tiles">${tiles.map(([k, l, i, a]) => `<a class="tile" href="#/${k}" style="--c:var(--${cmap[k]});--g:var(--g-${cmap[k]})"><span class="ti">${ic(i, 22)}</span><span class="arr">${ic('right', 18)}</span><b>${l}</b><span class="s muted">${esc(a)}</span></a>`).join('')}</div>
+      ${investHomeCard()}
       ${al.length ? `<div class="card"><div class="ch"><h3>Hinweise</h3><span class="badge danger">${al.length}</span></div>${al.slice(0, 6).map(x => `<div class="alert ${x.lvl} clickable" ${x.href ? `data-a="go" data-h="${x.href}"` : `data-a="edit" data-c="${x.c}" data-id="${x.id}"`}><span class="aic">${ic(x.icon, 18)}</span><div class="grow"><div class="t">${esc(x.t)}</div><div class="s">${esc(x.s)}</div></div>${ic('right', 16)}</div>`).join('')}</div>` : ''}
       <div class="card"><div class="ch"><h3>Nächste 7 Tage</h3><a class="btn sm" href="#/cal">Kalender</a></div>${agenda || '<p class="empty">Nichts geplant – geniesst die Ruhe.</p>'}</div>
       ${S.flags.demo ? `<div class="hint">${ic('bell', 16)}<span>Die App enthält Beispieldaten. Unter <a href="#/settings" style="text-decoration:underline">Familie → Daten</a> kannst du sie löschen und mit euren eigenen Daten starten.</span></div>` : ''}
@@ -689,9 +693,10 @@ views.fin = r => {
   else if (tab === 'sparen') { body = finGoals(); actions = `<button class="icon-btn pri" data-a="goalNew" aria-label="Neu">${ic('plus')}</button>`; }
   else if (tab === 'auswertung') body = finStats();
   else if (tab === 'konto') { body = finAccount(); actions = `<button class="btn pri sm" data-a="accountCheck">${ic('check', 16)} Kontostand</button>`; }
+  else if (tab === 'invest') { body = finInvest(); actions = `<button class="btn pri sm" data-a="invTrade">${ic('plus', 16)} Kauf</button>`; }
   else if (tab === 'rechnungen') { body = finBills(); actions = `<button class="btn pri sm" data-a="billNew">${ic('plus', 16)} Rechnung</button>`; }
   else { ensureMonth(ui.finMonth); body = finMonth(); actions = `<button class="btn pri sm" data-a="entryNew">${ic('plus', 16)} Ausgabe</button>`; }
-  return page({title: 'Finanzen', accent: 'fin', mod: 'fin', tab: tab === 'monat' || !r.tab ? 'monat' : tab, tabs: [['monat', 'Monat'], ['konto', 'Konto'], ['rechnungen', 'Rechnungen' + (S.bills.filter(b => ['pruefen', 'offen'].includes(billStatus(b))).length ? ' · ' + S.bills.filter(b => ['pruefen', 'offen'].includes(billStatus(b))).length : '')], ['fix', 'Fixposten'], ['sparen', 'Sparziele'], ['auswertung', 'Auswertung']], actions, body});
+  return page({title: 'Finanzen', accent: 'fin', mod: 'fin', tab: tab === 'monat' || !r.tab ? 'monat' : tab, tabs: [['monat', 'Monat'], ['konto', 'Konto'], ['rechnungen', 'Rechnungen' + (S.bills.filter(b => ['pruefen', 'offen'].includes(billStatus(b))).length ? ' · ' + S.bills.filter(b => ['pruefen', 'offen'].includes(billStatus(b))).length : '')], ['fix', 'Fixposten'], ['sparen', 'Sparziele'], ['invest', 'Invest'], ['auswertung', 'Auswertung']], actions, body});
 };
 const CAT_IC = {'Wohnen': '🏠', 'Lebensmittel': '🛒', 'Kinder': '🧸', 'Haushalt': '🧴', 'Mobilität': '🚗', 'Versicherungen': '🛡️', 'Gesundheit': '💊', 'Abos & Verträge': '📺', 'Freizeit': '🎉', 'Restaurant': '🍽️', 'Kleidung': '👕', 'Geschenke': '🎁', 'Haus/Bau': '🔨', 'Steuern': '🧾', 'Sonstiges': '📦', 'Lohn': '💼', 'Nebeneinkommen': '💡', 'Kinderzulagen': '👶', 'Sparen': '🐷'};
 const QCATS = ['Lebensmittel', 'Kinder', 'Haushalt', 'Restaurant', 'Freizeit', 'Mobilität', 'Kleidung', 'Gesundheit', 'Geschenke', 'Haus/Bau', 'Sonstiges'];
@@ -770,6 +775,166 @@ function finGoals() {
       <div class="s">${rest ? `Noch ${chf0(rest)}` : 'Ziel erreicht 🎉'}${g.deadline && rest ? ` · bis ${fmtD(g.deadline)} → ca. ${chf0(rest / ml)} pro Monat` : ''}</div></div>`;
   }).join('') + `<div class="hint">${ic('coin', 16)}<span>Einzahlungen werden im jeweiligen Monat unter «Sparen» verbucht – so siehst du, wie viel vom Sparpotenzial wirklich gespart wurde.</span></div>`;
 }
+// ---------- Invest (Bitcoin) ----------
+// Swissquote hat für Privatkunden keine Schnittstelle: Einzahlungen, Orders und Käufe werden von Hand erfasst
+// (Werte von der Swissquote-Abrechnung). Der Kurs kommt live von CoinGecko (Ersatz: Kraken).
+const BKEY = 'zuhause.btc';
+let BTC = (() => { try { return JSON.parse(localStorage.getItem(BKEY)) || null; } catch (e) { return null; } })();
+let btcBusy = false;
+const num2 = (n, d = 2) => Number(n || 0).toLocaleString('de-CH', {minimumFractionDigits: d, maximumFractionDigits: d});
+const usd = n => 'USD ' + num2(n);
+const usd0 = n => 'USD ' + Math.round(Number(n || 0)).toLocaleString('de-CH');
+const btcFmt = n => Number(n || 0).toLocaleString('de-CH', {maximumFractionDigits: 8}) + ' BTC';
+const sgnChf = n => (n > 0 ? '+ ' : n < 0 ? '− ' : '') + chf(Math.abs(n));
+const sgnPct = n => (n > 0 ? '+' : n < 0 ? '−' : '') + num2(Math.abs(n), 2) + ' %';
+const plColor = n => n > 0 ? 'var(--ok)' : n < 0 ? 'var(--danger)' : 'inherit';
+const hhmm = ts => { const d = new Date(ts); return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`; };
+const openOrders = () => ((S && S.invest && S.invest.orders) || []).filter(o => o.status === 'offen');
+const orderHit = o => !!(BTC && BTC.usd && +o.limitUsd && (o.side === 'sell' ? BTC.usd >= +o.limitUsd : BTC.usd <= +o.limitUsd));
+const hasInvest = () => !!(S && S.invest && (S.invest.trades.length || S.invest.orders.length || S.invest.deposits.length));
+const wantsBtc = () => { const r = route(); return (r.mod === 'fin' && r.tab === 'invest') || (r.mod === 'home' && hasInvest()); };
+
+async function btcFetch(manual) {
+  if (btcBusy) return; btcBusy = true;
+  let r = null;
+  try {
+    const j = await (await fetch('https://api.coingecko.com/api/v3/simple/price?ids=bitcoin&vs_currencies=chf,usd&include_24hr_change=true', {cache: 'no-store'})).json();
+    const b = j && j.bitcoin;
+    if (b && b.chf) r = {chf: +b.chf, usd: +b.usd, ch24: b.chf_24h_change ?? null, src: 'CoinGecko'};
+  } catch (e) { console.warn('CoinGecko', e); }
+  if (!r) try {
+    const j = await (await fetch('https://api.kraken.com/0/public/Ticker?pair=XBTCHF,XBTUSD', {cache: 'no-store'})).json();
+    const R = (j && j.result) || {}, ks = Object.keys(R), c = ks.find(k => k.endsWith('CHF')), u = ks.find(k => k.endsWith('USD'));
+    if (c) r = {chf: +R[c].c[0], usd: u ? +R[u].c[0] : null, ch24: null, src: 'Kraken'};
+  } catch (e) { console.warn('Kraken', e); }
+  btcBusy = false;
+  if (r) { BTC = {...r, ts: Date.now()}; try { localStorage.setItem(BKEY, JSON.stringify(BTC)); } catch (e) {} }
+  else if (manual) toast('Kurs konnte nicht geladen werden – Internet prüfen');
+  if (booted && wantsBtc()) { cloud.pendingRender = true; flushRemoteRender(); }
+}
+setInterval(() => { if (booted && !document.hidden && wantsBtc()) btcFetch(); }, 30000);
+
+function investCalc() {
+  const I = S.invest, p = BTC && BTC.chf;
+  const tr = I.trades.slice().sort((a, b) => (a.date || '').localeCompare(b.date || '') || (a.createdAt || 0) - (b.createdAt || 0));
+  let btc = 0, cost = 0, realized = 0, bought = 0, sold = 0;
+  for (const t of tr) {
+    const q = +t.btc || 0, amt = +t.chf || 0;
+    if (t.type === 'sell') { const part = Math.min(q, btc), avg = btc ? cost / btc : 0; realized += amt - avg * part; cost -= avg * part; btc -= part; sold += amt; }
+    else { btc += q; cost += amt; bought += amt; }
+  }
+  if (btc < 1e-10) { btc = 0; cost = 0; }
+  const dep = I.deposits.reduce((a, d) => a + (+d.amount || 0), 0);
+  const cash = dep - bought + sold;
+  const value = p ? btc * p : null;
+  const pl = value != null ? value - cost : null;
+  return {btc, cost, avg: btc ? cost / btc : 0, realized, dep, cash, value, pl, plPct: pl != null && cost ? pl / cost * 100 : null,
+    total: value != null ? value + cash : null, totalPl: value != null && dep ? value + cash - dep : null};
+}
+function priceCard() {
+  if (!BTC) return `<div class="card"><p class="empty">Bitcoin-Kurs wird geladen …</p></div>`;
+  const old = Date.now() - BTC.ts > 5 * 60e3;
+  return `<div class="card"><div class="ch"><h3>Bitcoin-Kurs</h3><span class="sp"></span><button class="icon-btn" data-a="btcRefresh" aria-label="Aktualisieren" title="Aktualisieren">${ic('repeat', 18)}</button></div>
+    <div class="big">${chf(BTC.chf)}</div>
+    <div class="small muted">${BTC.usd ? usd(BTC.usd) : ''}${BTC.ch24 != null ? ` · 24 h <b style="color:${plColor(BTC.ch24)}">${sgnPct(BTC.ch24)}</b>` : ''}</div>
+    <div class="small ${old ? '' : 'muted'}" style="margin-top:4px${old ? ';color:var(--warn,#b45309)' : ''}">Stand ${hhmm(BTC.ts)}${old ? ' (veraltet)' : ''} · Quelle ${esc(BTC.src)} · aktualisiert alle 30 Sek.</div></div>`;
+}
+function finInvest() {
+  if (!BTC || Date.now() - BTC.ts > 30e3) setTimeout(() => btcFetch(), 0);
+  const I = S.invest, c = investCalc();
+  const pos = c.btc > 0 ? `<div class="card">
+      <div class="l small muted">Gewinn / Verlust (offen)</div>
+      <div class="big" style="color:${plColor(c.pl)}">${c.pl != null ? sgnChf(c.pl) : '–'}</div>
+      <div class="small" style="color:${plColor(c.pl)};font-weight:700">${c.plPct != null ? sgnPct(c.plPct) : ''}</div>
+      <div class="stats" style="margin-top:12px">
+        <div class="stat"><div class="l">Bestand</div><div class="v" style="font-size:16px">${btcFmt(c.btc)}</div></div>
+        <div class="stat"><div class="l">Wert jetzt</div><div class="v">${c.value != null ? chf0(c.value) : '–'}</div></div>
+        <div class="stat"><div class="l">Bezahlt (inkl. Gebühren)</div><div class="v">${chf0(c.cost)}</div></div>
+        <div class="stat"><div class="l">Ø Kaufkurs / Break-even</div><div class="v">${chf0(c.avg)}</div></div>
+      </div>
+      ${c.realized ? `<div class="small muted" style="margin-top:10px">Realisiert durch Verkäufe: <b style="color:${plColor(c.realized)}">${sgnChf(c.realized)}</b></div>` : ''}</div>`
+    : `<div class="card"><p class="empty">Noch kein Bitcoin-Kauf erfasst.<br>Sobald deine Order in Swissquote ausgeführt ist, trag den Kauf hier ein – dann siehst du sofort dein Plus oder Minus.</p>
+      <div style="text-align:center"><button class="btn pri" data-a="invTrade">${ic('plus', 16)} Kauf erfassen</button></div></div>`;
+  const konto = c.dep ? `<div class="card"><div class="ch"><h3>Swissquote-Konto</h3></div>
+      <div class="kv"><span>Einbezahlt</span><span>${chf(c.dep)}</span><span>Cash (rechnerisch)</span><span>${chf(c.cash)}</span>
+      <span>Bitcoin-Wert</span><span>${c.value != null ? chf(c.value) : '–'}</span><span><b>Gesamtwert</b></span><span><b>${c.total != null ? chf(c.total) : '–'}</b></span>
+      <span><b>Gesamt +/−</b></span><span><b style="color:${plColor(c.totalPl)}">${c.totalPl != null ? sgnChf(c.totalPl) + ' (' + sgnPct(c.totalPl / c.dep * 100) + ')' : '–'}</b></span></div>
+      <div class="small muted" style="margin-top:8px">Gesamt +/− = Gesamtwert minus alles Einbezahlte, also inkl. Gebühren und Wechselkurs.</div></div>` : '';
+  const orders = I.orders.slice().sort((a, b) => (a.status === 'offen' ? 0 : 1) - (b.status === 'offen' ? 0 : 1) || (b.date || '').localeCompare(a.date || ''));
+  const orderRow = o => {
+    const hit = o.status === 'offen' && orderHit(o);
+    const dist = BTC && BTC.usd && +o.limitUsd ? (o.side === 'sell' ? (+o.limitUsd - BTC.usd) / BTC.usd : (BTC.usd - +o.limitUsd) / BTC.usd) * 100 : null;
+    const sub = o.status === 'offen' ? (hit ? 'Limit erreicht – in Swissquote prüfen, ob ausgeführt' : dist != null ? `Kurs muss noch ${num2(Math.max(0, dist), 1)} % ${o.side === 'sell' ? 'steigen' : 'fallen'}` : 'offen')
+      : o.status === 'ausgefuehrt' ? 'ausgeführt' : 'storniert';
+    return `<div class="row"><span class="catic">${o.side === 'sell' ? '📤' : '📥'}</span>
+      <div class="grow clickable" data-a="invEdit" data-k="orders" data-id="${o.id}"><div class="t">${o.side === 'sell' ? 'Verkauf' : 'Kauf'} Limit ${usd0(o.limitUsd)}${hit ? ' <span class="badge warn">erreicht</span>' : o.status !== 'offen' ? ` <span class="badge">${o.status === 'ausgefuehrt' ? 'ausgeführt' : 'storniert'}</span>` : ''}</div>
+      <div class="s"${hit ? ' style="color:var(--danger)"' : ''}>${esc([fmtD(o.date), o.sizeUsd ? 'Grösse ' + usd0(o.sizeUsd) : '', sub].filter(Boolean).join(' · '))}</div></div>
+      ${o.status === 'offen' ? `<button class="btn sm pri" data-a="invFill" data-id="${o.id}">${ic('check', 15)} Ausgeführt</button>` : ''}</div>`;
+  };
+  const trades = I.trades.slice().sort((a, b) => (b.date || '').localeCompare(a.date || ''));
+  const tradeRow = t => {
+    const now = BTC && BTC.chf && t.type !== 'sell' ? (+t.btc || 0) * BTC.chf - (+t.chf || 0) : null;
+    return `<div class="row clickable" data-a="invEdit" data-k="trades" data-id="${t.id}"><span class="catic">${t.type === 'sell' ? '💰' : '₿'}</span>
+      <div class="grow"><div class="t">${t.type === 'sell' ? 'Verkauf' : 'Kauf'} ${btcFmt(t.btc)}</div>
+      <div class="s">${esc([fmtD(t.date), t.priceUsd ? 'zu ' + usd0(t.priceUsd) : '', t.btc ? 'eff. ' + chf0((+t.chf || 0) / (+t.btc)) + '/BTC' : ''].filter(Boolean).join(' · '))}</div></div>
+      <div style="text-align:right"><div class="amt${t.type === 'sell' ? ' pos' : ''}">${chf(t.chf)}</div>${now != null ? `<div class="s" style="color:${plColor(now)};font-weight:700">${sgnChf(now)}</div>` : ''}</div></div>`;
+  };
+  const deps = I.deposits.slice().sort((a, b) => (b.date || '').localeCompare(a.date || ''));
+  return priceCard() + pos + konto
+    + `<div class="card"><div class="ch"><h3>Orders</h3><span class="badge">${openOrders().length} offen</span><span class="sp"></span><button class="icon-btn" data-a="invOrder" aria-label="Order erfassen">${ic('plus')}</button></div>
+      ${orders.map(orderRow).join('') || '<p class="empty">Keine Orders erfasst</p>'}</div>`
+    + `<div class="card"><div class="ch"><h3>Käufe</h3><span class="badge">${trades.length}</span><span class="sp"></span><button class="icon-btn" data-a="invTrade" aria-label="Kauf oder Verkauf erfassen">${ic('plus')}</button></div>
+      ${trades.map(tradeRow).join('') || '<p class="empty">Noch nichts erfasst</p>'}</div>`
+    + `<div class="card"><div class="ch"><h3>Einzahlungen</h3><b class="amt">${chf0(c.dep)}</b><button class="icon-btn" data-a="invDeposit" aria-label="Einzahlung erfassen">${ic('plus')}</button></div>
+      ${deps.map(d => `<div class="row clickable" data-a="invEdit" data-k="deposits" data-id="${d.id}"><span class="catic">🏦</span><div class="grow"><div class="t">${+d.amount < 0 ? 'Auszahlung' : 'Einzahlung'}</div><div class="s">${esc([fmtD(d.date), d.note].filter(Boolean).join(' · '))}</div></div><div class="amt${+d.amount >= 0 ? ' pos' : ''}">${chf(d.amount)}</div></div>`).join('') || '<p class="empty">Noch keine Einzahlung erfasst</p>'}</div>`
+    + `<div class="hint">${ic('shield', 16)}<span>Swissquote bietet Privatkunden keine Schnittstelle – die App liest dein Konto nicht. Trag Käufe mit den Werten von der Swissquote-Abrechnung ein (Menge BTC und total belasteter CHF-Betrag). Der Live-Kurs kann leicht vom Swissquote-Kurs abweichen (Spread).</span></div>`;
+}
+function investHomeCard() {
+  if (!hasInvest()) return '';
+  if (!BTC || Date.now() - BTC.ts > 30e3) setTimeout(() => btcFetch(), 0);
+  const c = investCalc(), hits = openOrders().filter(orderHit).length;
+  const line = c.btc > 0 ? `<div class="big" style="color:${plColor(c.pl)};font-size:24px">${c.pl != null ? sgnChf(c.pl) : '–'}</div><div class="small" style="color:${plColor(c.pl)};font-weight:700">${c.plPct != null ? sgnPct(c.plPct) : ''} · Wert ${c.value != null ? chf0(c.value) : '–'}</div>`
+    : `<div class="small muted">${openOrders().length ? `${openOrders().length} offene Order${openOrders().length > 1 ? 's' : ''}${hits ? ' – Limit erreicht!' : ''}` : 'Noch kein Kauf erfasst'}</div>`;
+  return `<a class="card" href="#/fin/invest" style="display:block;color:inherit;text-decoration:none"><div class="ch"><h3>₿ Bitcoin</h3><span class="sp"></span><span class="small muted">${BTC ? chf0(BTC.chf) + (BTC.ch24 != null ? ` · ${sgnPct(BTC.ch24)}` : '') : ''}</span></div>${line}</a>`;
+}
+function depositForm(id) {
+  const d = id ? S.invest.deposits.find(x => x.id === id) : {date: today()};
+  if (!d) return;
+  form({title: id ? 'Einzahlung bearbeiten' : 'Einzahlung auf Swissquote', accent: 'fin', data: d, fields: [
+    {k: 'amount', l: 'Betrag (CHF)', t: 'number', req: true, half: true, ph: 'negativ = Auszahlung'}, {k: 'date', l: 'Datum', t: 'date', half: true},
+    {k: 'note', l: 'Notiz', ph: 'optional'}],
+    onSave(v) { if (id) Object.assign(d, v); else S.invest.deposits.push({...v, id: uid(), createdAt: Date.now()}); toast('Einzahlung gespeichert'); },
+    onDelete: id ? () => { S.invest.deposits = S.invest.deposits.filter(x => x.id !== id); } : null});
+}
+function orderForm(id) {
+  const o = id ? S.invest.orders.find(x => x.id === id) : {date: today(), side: 'buy', status: 'offen'};
+  if (!o) return;
+  form({title: id ? 'Order bearbeiten' : 'Limit-Order erfassen', accent: 'fin', data: o, fields: [
+    {k: 'side', l: 'Art', t: 'select', opt: [['buy', 'Kauf'], ['sell', 'Verkauf']], half: true}, {k: 'date', l: 'Erteilt am', t: 'date', half: true},
+    {k: 'limitUsd', l: 'Limit-Kurs (USD pro 1 BTC)', t: 'number', req: true, half: true}, {k: 'sizeUsd', l: 'Ordergrösse (USD)', t: 'number', half: true, ph: 'optional'},
+    {k: 'status', l: 'Status', t: 'select', opt: [['offen', 'Offen'], ['ausgefuehrt', 'Ausgeführt'], ['storniert', 'Storniert']], half: true},
+    {k: 'note', l: 'Notiz', ph: 'optional'}],
+    extra: `<div class="hint">${ic('bell', 16)}<span>Die App vergleicht den Limit-Kurs laufend mit dem Live-Kurs und meldet sich, sobald er erreicht ist. Die Order selbst läuft nur in Swissquote.</span></div>`,
+    onSave(v) { if (id) Object.assign(o, v); else S.invest.orders.push({...v, id: uid(), createdAt: Date.now()}); toast('Order gespeichert'); },
+    onDelete: id ? () => { S.invest.orders = S.invest.orders.filter(x => x.id !== id); } : null});
+}
+function tradeForm(id, preset = {}) {
+  const t = id ? S.invest.trades.find(x => x.id === id) : {type: 'buy', date: today(), ...preset};
+  if (!t) return;
+  form({title: id ? 'Eintrag bearbeiten' : (t.type === 'sell' ? 'Verkauf erfassen' : 'Kauf erfassen'), accent: 'fin', data: t, fields: [
+    {k: 'type', l: 'Art', t: 'select', opt: [['buy', 'Kauf'], ['sell', 'Verkauf']], half: true}, {k: 'date', l: 'Datum', t: 'date', half: true},
+    {k: 'btc', l: 'Menge (BTC)', t: 'number', req: true, half: true, ph: 'z.B. 0.25'}, {k: 'chf', l: 'Total in CHF inkl. Gebühren', t: 'number', req: true, half: true, ph: 'laut Abrechnung'},
+    {k: 'priceUsd', l: 'Ausführungskurs (USD)', t: 'number', half: true, ph: 'optional'}, {k: 'note', l: 'Notiz', half: true, ph: 'optional'}],
+    extra: `<div class="hint">${ic('receipt', 16)}<span>Bei einem Kauf: den Betrag, der dem CHF-Konto belastet wurde (inkl. Courtage & Wechselkurs). Bei einem Verkauf: den Betrag, der gutgeschrieben wurde.</span></div>`,
+    onSave(v) {
+      if (!(v.btc > 0) || !(v.chf > 0)) { toast('Menge und Betrag müssen grösser als 0 sein'); return false; }
+      if (id) Object.assign(t, v); else S.invest.trades.push({...v, orderId: preset.orderId || null, id: uid(), createdAt: Date.now()});
+      if (preset.orderId) { const o = S.invest.orders.find(x => x.id === preset.orderId); if (o) o.status = 'ausgefuehrt'; }
+      toast(v.type === 'sell' ? 'Verkauf erfasst' : 'Kauf erfasst');
+    },
+    onDelete: id ? () => { S.invest.trades = S.invest.trades.filter(x => x.id !== id); } : null});
+}
+
 // ---------- Kontrolle Konto ----------
 // Gesamt = Betrag laut Bank am Abgleich-Zeitpunkt, danach bezahlte Einnahmen, Ausgaben und Hausbau-Zahlungen.
 // Sparen steckt schon im Kontostand: es wird nicht extra dazugerechnet.
@@ -1610,6 +1775,13 @@ const A = {
   monthClose() { const mk = ui.finMonth; if (monthClosed(mk)) { S.months[mk].closed = false; S.months[mk].closedAt = null; toast('Monat wieder geöffnet'); } else { closeMonth(mk, today(), false); toast('Monat abgeschlossen – Sparen verbucht, offene Rechnungen bezahlt'); } commit(); },
   templateNew() { templateForm(null); },
   goalNew() { goalForm(null); },
+  // Invest
+  invTrade() { tradeForm(null); },
+  invOrder() { orderForm(null); },
+  invDeposit() { depositForm(null); },
+  invEdit(d) { ({trades: tradeForm, orders: orderForm, deposits: depositForm})[d.k](d.id); },
+  invFill(d) { const o = S.invest.orders.find(x => x.id === d.id); if (o) tradeForm(null, {type: 'buy', date: today(), priceUsd: o.limitUsd, orderId: o.id}); },
+  btcRefresh() { btcFetch(true); },
   goalDeposit(d) { goalDeposit(d.id); },
   // Einkauf
   listNew() { listForm(null); },
@@ -1935,7 +2107,7 @@ var booted = false;
 var cloud = {on: false, user: null, synced: {}, unsubs: [], pendingRender: false, rt: null};
 const HH = 'households/main';
 const SYNC_COLS = ['members', 'events', 'tasks', 'templates', 'entries', 'goals', 'lists', 'items', 'recipes', 'units', 'rooms', 'hcosts', 'offers', 'milestones', 'contacts', 'defects', 'hnotes', 'files', 'contracts', 'warranties', 'bills'];
-const META_KEYS = ['months', 'meals', 'house', 'flags', 'account'];
+const META_KEYS = ['months', 'meals', 'house', 'flags', 'account', 'invest'];
 const fb = () => window.FB.fns;
 const loadSettings = () => { try { return JSON.parse(localStorage.getItem(SKEY)) || {}; } catch (e) { return {}; } };
 
